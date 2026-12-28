@@ -2,6 +2,8 @@ import express from "express";
 import cluster from "cluster";
 import os from "os";
 import { Readable } from "stream";
+import { pipeline } from "stream/promises";
+import type { Response } from "express";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
 import { toNodeHandler } from "better-auth/node";
@@ -16,6 +18,29 @@ const port = process.env.PORT || 8080;
 const nodeEnv = process.env.NODE_ENV || "production";
 
 const coreCount = os.cpus().length;
+
+// Piping a fetch body straight into a response leaves the Readable without an
+// error listener: a reset or truncated upstream connection then emits an
+// unhandled 'error' event and crashes the worker. pipeline() handles both
+// upstream failures and client disconnects, destroying the other stream.
+async function sendUpstreamBody(
+    body: ReadableStream<Uint8Array> | null,
+    res: Response
+) {
+    if (!body) return res.sendStatus(502);
+
+    try {
+        await pipeline(
+            Readable.fromWeb(
+                body as unknown as import("stream/web").ReadableStream
+            ),
+            res
+        );
+    } catch {
+        if (!res.headersSent) res.sendStatus(502);
+        else res.destroy();
+    }
+}
 
 async function main() {
     if (cluster.isPrimary) {
@@ -91,9 +116,7 @@ async function main() {
             // stale wasm against a new js glue (RuntimeError: null function)
             res.setHeader("Cache-Control", "public, max-age=600");
 
-            Readable.fromWeb(
-                upstream.body as unknown as import("stream/web").ReadableStream
-            ).pipe(res);
+            await sendUpstreamBody(upstream.body, res);
         } catch {
             res.sendStatus(502);
         }
@@ -127,9 +150,7 @@ async function main() {
             // body we stream. Leave it unset and let Node use chunked encoding.
             res.removeHeader("Content-Length");
 
-            Readable.fromWeb(
-                upstream.body as unknown as import("stream/web").ReadableStream
-            ).pipe(res);
+            await sendUpstreamBody(upstream.body, res);
         } catch {
             res.sendStatus(502);
         }
